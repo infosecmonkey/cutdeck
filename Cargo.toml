@@ -1,0 +1,19 @@
+[package]
+name = "cutdeck"
+version = "0.1.0"
+edition = "2024"
+description = "A desktop front end for FFmpeg: convert, trim, split and join media files"
+
+[dependencies]
+eframe = { version = "0.37", features = ["persistence"] }
+rfd = "0.18"
+serde = { version = "1.0.229", features = ["derive"] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.37", features = ["wgpu", "snapshot"] }
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+strip = true

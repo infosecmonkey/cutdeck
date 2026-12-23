@@ -1,0 +1,63 @@
+# CutDeck
+
+A desktop front end for FFmpeg. Drop in MKV, WebM, MP4, MOV or almost anything else, then convert it, trim it,
+cut pieces out, or join files together. It is one Rust program (egui) for macOS, Windows and Linux.
+
+## Needs FFmpeg
+
+| | |
+|---|---|
+| macOS | `brew install ffmpeg` |
+| Windows | `winget install Gyan.FFmpeg` |
+| Linux | `sudo apt install ffmpeg` |
+
+CutDeck looks next to itself, on `PATH` and in the usual install folders. The **FFmpeg…** button picks another one,
+and so does the `CUTDECK_FFMPEG` environment variable. `ffprobe` is not needed.
+
+## Build
+
+```bash
+./scripts/make-app.sh     # macOS: dist/CutDeck.app, for Apple Silicon and Intel
+```
+
+```bash
+cargo build --release     # Windows and Linux: target/release/cutdeck
+```
+
+The macOS app is signed ad hoc, for use on the Mac that built it. Giving it to others needs a Developer ID
+signature and notarization.
+
+## Use
+
+* **Convert:** add a file, pick a format, press Export.
+* **Trim:** drag the blue handles, or move the playhead and press Set start or Set end.
+* **Cut a piece out:** split before it and after it, remove the middle clip, then export the rest joined.
+* **Join:** add several files, order them with Up and Down, choose *Join into one file*.
+* **Batch:** add several files and choose *Separate files*.
+
+| Key | |
+|---|---|
+| Left / Right | one frame (with Shift: one second) |
+| I / O | set start / end |
+| S | split |
+| Delete | remove the clip |
+| Cmd/Ctrl+Z | undo |
+| Cmd/Ctrl+O | add files |
+
+**Automatic** codecs copy a stream untouched when the new format can hold it, so MKV to MP4 often takes seconds and
+loses nothing. Otherwise the stream is re-encoded. A trimmed start is always re-encoded so the cut is exact.
+**Copy** never re-encodes video, but can only cut at keyframes. *What will happen* shows the decision before you export.
+
+Existing files are never overwritten. Exports are written under a temporary name and renamed when complete.
+
+## Limits
+
+* The preview shows still frames. There is no playback with sound.
+* Joining keeps the first audio track of each clip and drops subtitles.
+* HDR is not tone-mapped. Use H.265 or AV1 to keep it.
+
+## Code
+
+`ffmpeg.rs` finds FFmpeg and reads files, `plan.rs` turns clips and settings into commands, `runner.rs` runs them,
+`preview.rs` decodes frames and `app.rs` is the window. `cargo test` makes its own media, runs real exports and
+drives the window without a screen. The media tests are skipped if there is no FFmpeg.
