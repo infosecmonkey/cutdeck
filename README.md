@@ -74,3 +74,7 @@ Existing files are never overwritten. Exports are written under a temporary name
 `ffmpeg.rs` finds FFmpeg and reads files, `plan.rs` turns clips and settings into commands, `runner.rs` runs them,
 `preview.rs` decodes frames and `app.rs` is the window. `cargo test` makes its own media, runs real exports and
 drives the window without a screen. The media tests are skipped if there is no FFmpeg.
+
+## License
+
+[MIT](LICENSE). FFmpeg is a separate program with its own license, and is not included.
