@@ -3,6 +3,13 @@
 A desktop front end for FFmpeg. Drop in MKV, WebM, MP4, MOV or almost anything else, then convert it, trim it,
 cut pieces out, or join files together. It is one Rust program (egui) for macOS, Windows and Linux.
 
+## Download
+
+**macOS:** get the DMG from the [latest release](https://github.com/infosecmonkey/cutdeck/releases/latest), open it
+and drag CutDeck to Applications. It runs on Apple Silicon and Intel, and is notarized by Apple.
+
+**Windows and Linux:** build it from source (below). The code compiles for both but hasn't been tested on them yet.
+
 ## Needs FFmpeg
 
 | | |
