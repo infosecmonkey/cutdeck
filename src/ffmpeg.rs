@@ -99,9 +99,12 @@ fn encoder_works(ffmpeg: &Path, encoder: &str) -> bool {
 /// usual package-manager folders are checked as well.
 pub fn candidates(chosen: Option<&Path>) -> Vec<PathBuf> {
     let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    // Set, this is the only place to look.
+    if let Some(only) = std::env::var_os("CUTDECK_FFMPEG") {
+        return Some(PathBuf::from(only)).filter(|p| p.is_file()).into_iter().collect();
+    }
     let mut v: Vec<PathBuf> = Vec::new();
     v.extend(chosen.map(Path::to_path_buf));
-    v.extend(std::env::var_os("CUTDECK_FFMPEG").map(PathBuf::from));
     if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
         v.push(dir.join(exe));
     }
@@ -320,7 +323,11 @@ fn parse_banner(text: &str, path: &Path) -> Option<MediaInfo> {
             } else if let Some(s) = body.strip_prefix("Subtitle: ") {
                 info.subtitles.push(SubtitleStream { index, codec: first_word(s) });
             }
-        } else if in_video && let Some(r) = t.strip_prefix("displaymatrix: rotation of ") {
+        } else if in_video
+            // "displaymatrix: rotation of" up to FFmpeg 8, "Display Matrix: rotation of" from 9.
+            && let Some((_, r)) = t.split_once("rotation of ")
+            && t.to_ascii_lowercase().starts_with("display")
+        {
             let deg = r.split_whitespace().next().and_then(|d| d.parse::<f64>().ok()).unwrap_or(0.0);
             if let Some(v) = &mut info.video {
                 v.rotation = (deg.round() as i32).rem_euclid(360);
@@ -407,6 +414,8 @@ mod tests {
         assert_eq!(i.duration, 0.0);
         let v = i.video.unwrap();
         assert_eq!((v.width, v.height, v.rotation), (1080, 1920, 270));
+        let newer = b.replace("displaymatrix:", "Display Matrix:");
+        assert_eq!(parse_banner(&newer, Path::new("x")).unwrap().video.unwrap(), v);
     }
 
     #[test]

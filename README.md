@@ -11,8 +11,8 @@ cut pieces out, or join files together. It is one Rust program (egui) for macOS,
 | Windows | `winget install Gyan.FFmpeg` |
 | Linux | `sudo apt install ffmpeg` |
 
-CutDeck looks next to itself, on `PATH` and in the usual install folders. The **FFmpeg…** button picks another one,
-and so does the `CUTDECK_FFMPEG` environment variable. `ffprobe` is not needed.
+CutDeck looks next to itself, on `PATH` and in the usual install folders. The **FFmpeg…** button picks another one.
+If the `CUTDECK_FFMPEG` environment variable is set, only that program is used. `ffprobe` is not needed.
 
 ## Build
 
@@ -24,8 +24,14 @@ and so does the `CUTDECK_FFMPEG` environment variable. `ffprobe` is not needed.
 cargo build --release     # Windows and Linux: target/release/cutdeck
 ```
 
-The macOS app is signed ad hoc, for use on the Mac that built it. Giving it to others needs a Developer ID
-signature and notarization.
+That app is signed ad hoc, for use on the Mac that built it. To share it, build a DMG that Apple has approved:
+
+```bash
+./scripts/make-dmg.sh --notarize     # dist/CutDeck-<version>.dmg
+```
+
+This needs a Developer ID certificate and saved notary credentials; the top of the script explains both. On a Mac
+without FFmpeg the app opens with a popup that gives the Homebrew and FFmpeg commands to run.
 
 ## Use
 
@@ -45,7 +51,7 @@ signature and notarization.
 | Cmd/Ctrl+O | add files |
 
 **Automatic** codecs copy a stream untouched when the new format can hold it, so MKV to MP4 often takes seconds and
-loses nothing. Otherwise the stream is re-encoded. A trimmed start is always re-encoded so the cut is exact.
+loses nothing. Otherwise the stream is re-encoded. Trimmed video is always re-encoded so the cut is exact.
 **Copy** never re-encodes video, but can only cut at keyframes. *What will happen* shows the decision before you export.
 
 Existing files are never overwritten. Exports are written under a temporary name and renamed when complete.

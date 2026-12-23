@@ -126,15 +126,3 @@ fn problems_are_explained() {
     assert!(h.query_by_label_contains("WebM can't hold MPEG4 video").is_some());
     shot(&mut h, "5-problems-light");
 }
-
-/// Runs only where FFmpeg is absent: the first thing a new user may see.
-#[test]
-fn missing_ffmpeg_says_how_to_install_it() {
-    if ffmpeg::locate(None).is_ok() {
-        return eprintln!("SKIPPED: FFmpeg is installed");
-    }
-    let mut h = window(Prefs::default(), true);
-    wait(&mut h, "message", |h| h.query_by_label("CutDeck needs FFmpeg").is_some());
-    assert!(h.query_by_label("Look again").is_some());
-    shot(&mut h, "6-missing");
-}

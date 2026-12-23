@@ -100,6 +100,8 @@ fn mkv_to_mp4_is_copied_with_every_track() {
 #[test]
 fn trim_is_exact() {
     let f = fixtures!();
+    let o = f.export("trim-end.mp4", &[f.clip("a.mkv", 0.0, 1.5)], &settings(Format::Mp4));
+    near(o.duration, 1.5, 0.05);
     let o = f.export("trim.mp4", &[f.clip("a.mkv", 4.5, 6.5)], &settings(Format::Mp4));
     near(o.duration, 2.0, 0.1);
     assert_eq!((f.color(&o, 0.3), f.color(&o, 0.7)), ('r', 'b'));
@@ -132,8 +134,8 @@ fn lossless_join_of_matching_clips() {
     // There is a keyframe at 5 s, where the color changes, and copying has to start there.
     let clips = [f.clip("a.mkv", 0.0, 2.0), f.clip("a.mkv", 6.0, 10.0)];
     let o = f.export("lossless.mp4", &clips, &s);
-    near(o.duration, 7.0, 0.25);
-    assert_eq!((f.color(&o, 1.5), f.color(&o, 2.5)), ('r', 'b'));
+    near(o.duration, 7.0, 0.35); // B-frames let the first part run slightly long
+    assert_eq!((f.color(&o, 1.5), f.color(&o, 2.8)), ('r', 'b'));
     let bad = [f.clip("a.mkv", 0.0, 2.0), f.clip("silent.mp4", 0.0, 1.0)];
     assert!(plan(&f.ff, &bad, &s, Path::new("o"), Path::new("w")).unwrap_err().contains("differs"));
 }

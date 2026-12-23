@@ -32,7 +32,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleName</key>               <string>CutDeck</string>
   <key>CFBundleDisplayName</key>        <string>CutDeck</string>
-  <key>CFBundleIdentifier</key>         <string>local.cutdeck</string>
+  <key>CFBundleIdentifier</key>         <string>com.infosecmonkey.cutdeck</string>
   <key>CFBundleExecutable</key>         <string>cutdeck</string>
   <key>CFBundleIconFile</key>           <string>AppIcon</string>
   <key>CFBundlePackageType</key>        <string>APPL</string>
@@ -44,7 +44,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Ad-hoc signature so macOS runs it locally without complaint.
-codesign --force --deep --sign - "$APP" >/dev/null
+# SIGN_IDENTITY is set by make-dmg.sh. Without it the app is signed ad hoc, which is
+# enough to run it on this Mac.
+if [[ -n "${SIGN_IDENTITY:-}" ]]; then
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
+else
+    codesign --force --sign - "$APP"
+fi
 echo "Built $APP"
 echo "Open it with:  open \"$APP\"   (or drag it to /Applications)"

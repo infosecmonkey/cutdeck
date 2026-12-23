@@ -12,6 +12,18 @@ pub struct Frame {
 
 /// The picture at `time`, scaled to fit `max`. Sound-only files give their waveform.
 pub fn frame(ffmpeg: &Path, info: &MediaInfo, time: f64, max: (u32, u32)) -> Result<Frame, String> {
+    // The sound can outlast the picture, so near the end step back to the last frame.
+    let mut result = decode(ffmpeg, info, time, max);
+    for back in [0.1, 0.5, 2.0, 10.0] {
+        if result.is_ok() || info.video.is_none() || time < info.duration - 10.0 {
+            break;
+        }
+        result = decode(ffmpeg, info, time - back, max);
+    }
+    result
+}
+
+fn decode(ffmpeg: &Path, info: &MediaInfo, time: f64, max: (u32, u32)) -> Result<Frame, String> {
     let mut c = command(ffmpeg);
     c.args(["-v", "error", "-nostdin"]);
     let (w, h) = match &info.video {

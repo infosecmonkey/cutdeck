@@ -93,6 +93,9 @@ pub struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     engine: Engine,
+    /// The programs tried at the last search, and when we last looked for new ones.
+    tried: Vec<PathBuf>,
+    last_look: Instant,
     /// Files waiting for FFmpeg to be found.
     pending: Vec<PathBuf>,
     loading: usize,
@@ -154,13 +157,26 @@ fn reveal(path: &Path) {
 
 const REVEAL: &str = if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in folder" };
 
-const INSTALL: &str = if cfg!(target_os = "macos") {
-    "brew install ffmpeg"
+/// What a new user has to run, in order: (what it does, command).
+/// Homebrew's full path is used because its installer doesn't add `brew` to PATH.
+const SETUP: &[(&str, &str)] = if cfg!(target_os = "macos") {
+    &[
+        ("Install Homebrew (skip this if you have it)", HOMEBREW),
+        (
+            "Install FFmpeg",
+            if cfg!(target_arch = "aarch64") {
+                "/opt/homebrew/bin/brew install ffmpeg"
+            } else {
+                "/usr/local/bin/brew install ffmpeg"
+            },
+        ),
+    ]
 } else if cfg!(windows) {
-    "winget install Gyan.FFmpeg"
+    &[("Install FFmpeg", "winget install Gyan.FFmpeg")]
 } else {
-    "sudo apt install ffmpeg"
+    &[("Install FFmpeg", "sudo apt install ffmpeg")]
 };
+const HOMEBREW: &str = r#"/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)""#;
 
 fn weak_error(ui: &egui::Ui) -> Color32 {
     if ui.visuals().dark_mode { Color32::from_rgb(255, 120, 110) } else { Color32::from_rgb(185, 30, 30) }
@@ -193,6 +209,8 @@ impl App {
             tx,
             rx,
             engine: Engine::Searching,
+            tried: Vec::new(),
+            last_look: Instant::now(),
             pending: Vec::new(),
             loading: 0,
             items: Vec::new(),
@@ -224,6 +242,8 @@ impl App {
     fn find_ffmpeg(&mut self) {
         self.engine = Engine::Searching;
         let chosen = self.prefs.ffmpeg.clone();
+        self.tried = ffmpeg::candidates(chosen.as_deref());
+        self.last_look = Instant::now();
         self.background(move |tx| {
             let _ = tx.send(Msg::Engine(ffmpeg::locate(chosen.as_deref())));
         });
@@ -503,8 +523,7 @@ impl App {
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         if let Engine::Missing(why) = &self.engine {
             let why = why.clone();
-            egui::CentralPanel::default().show(ui, |ui| self.missing_ui(ui, &why));
-            return;
+            self.missing_ui(ui, &why);
         }
         if !self.jobs.is_empty() {
             egui::Panel::bottom("exports").resizable(true).default_size(130.0).min_size(70.0).show(ui, |ui| self.jobs_ui(ui));
@@ -600,25 +619,52 @@ impl App {
         }
     }
 
+    /// The setup popup. It closes by itself once FFmpeg appears.
     fn missing_ui(&mut self, ui: &mut egui::Ui, why: &str) {
-        ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() * 0.25);
-            ui.heading("CutDeck needs FFmpeg");
-            ui.add_space(6.0);
-            ui.label(why);
-            ui.label("Install it by running this in a terminal, then look again:");
-            ui.add_space(8.0);
-            ui.code(INSTALL);
-            ui.add_space(12.0);
-            if ui.button("Copy command").clicked() {
-                ui.ctx().copy_text(INSTALL.into());
-            }
-            if ui.button("Look again").clicked() {
+        ui.ctx().request_repaint_after(Duration::from_secs(2));
+        if self.last_look.elapsed() > Duration::from_secs(2) {
+            self.last_look = Instant::now();
+            let now = ffmpeg::candidates(self.prefs.ffmpeg.as_deref());
+            if now != self.tried {
                 self.find_ffmpeg();
+                return;
             }
-            if ui.button("Choose the ffmpeg program…").clicked() {
-                self.choose_ffmpeg();
+        }
+        egui::Modal::new(egui::Id::unique("setup")).show(ui.ctx(), |ui| {
+            ui.set_width(560.0);
+            ui.heading("One-time setup: install FFmpeg");
+            ui.add_space(4.0);
+            ui.label("CutDeck uses the free FFmpeg program to read and convert media.");
+            ui.weak(why);
+            ui.add_space(8.0);
+            ui.label("Open Terminal, then paste each command and press Return:");
+            for (i, (what, command)) in SETUP.iter().enumerate() {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.strong(format!("{}. {what}", i + 1));
+                    if ui.small_button(format!("Copy command {}", i + 1)).clicked() {
+                        ui.ctx().copy_text(command.to_string());
+                    }
+                });
+                ui.code(*command);
             }
+            ui.add_space(12.0);
+            if cfg!(target_os = "macos") {
+                ui.weak("Homebrew asks for your Mac password. Typing it shows nothing on screen, which is normal.");
+            }
+            ui.weak("This message closes by itself when FFmpeg is ready.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if cfg!(target_os = "macos") && ui.button("Open Terminal").clicked() {
+                    let _ = ffmpeg::command(Path::new("/usr/bin/open")).args(["-a", "Terminal"]).status();
+                }
+                if ui.button("Look again").clicked() {
+                    self.find_ffmpeg();
+                }
+                if ui.button("Choose the ffmpeg program…").clicked() {
+                    self.choose_ffmpeg();
+                }
+            });
         });
     }
 

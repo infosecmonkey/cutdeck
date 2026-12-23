@@ -461,7 +461,7 @@ fn single(ff: &Ffmpeg, c: &Clip, s: &Settings, out: &Path, p: &mut Plan) -> Resu
                     s.format.label(), v.codec.to_uppercase()));
             }
             VideoCodec::Copy => Do::Copy,
-            VideoCodec::Auto if fits && !edited && !c.cut_at_start() => Do::Copy,
+            VideoCodec::Auto if fits && !edited && !c.cut_at_start() && !c.cut_at_end() => Do::Copy,
             _ => {
                 let (codec, enc) = video_encoder(ff, s)?;
                 Do::Encode(codec, enc)
@@ -472,8 +472,8 @@ fn single(ff: &Ffmpeg, c: &Clip, s: &Settings, out: &Path, p: &mut Plan) -> Resu
             Do::Copy => {
                 a.add(&["-c:v", "copy"]);
                 p.summary.push(format!("Video: copy {} unchanged", v.codec.to_uppercase()));
-                if c.cut_at_start() {
-                    p.notes.push("Copying can only start on a keyframe, so the clip may begin a few seconds early. Use Automatic for an exact cut.".into());
+                if c.cut_at_start() || c.cut_at_end() {
+                    p.notes.push("Copying can only start on a keyframe, so the clip may begin a few seconds early, and may end slightly late. Use Automatic for an exact cut.".into());
                 }
                 out_video = Some(v.codec.clone());
             }
@@ -700,7 +700,7 @@ fn join_encode(ff: &Ffmpeg, clips: &[Clip], s: &Settings, out: &Path, p: &mut Pl
     a.path(out);
     p.steps.push(Step { args: a.0, seconds: clips.iter().map(Clip::len).sum(), fps: None, list: None });
     if s.video == VideoCodec::Auto && s.format.has_video() && mismatch(clips, s).is_none()
-        && !clips.iter().any(Clip::cut_at_start)
+        && !clips.iter().any(|c| c.cut_at_start() || c.cut_at_end())
     {
         p.notes.push("These clips match, so the Copy video codec can join them faster with no quality loss.".into());
     }
@@ -798,8 +798,8 @@ fn join_copy(ff: &Ffmpeg, clips: &[Clip], s: &Settings, out: &Path, work: &Path,
     } else {
         p.summary.push("Audio: none".into());
     }
-    if video.is_some() && clips.iter().any(Clip::cut_at_start) {
-        p.notes.push("Copying can only start on a keyframe, so clips may begin a few seconds early. Use Automatic for exact cuts.".into());
+    if video.is_some() && clips.iter().any(|c| c.cut_at_start() || c.cut_at_end()) {
+        p.notes.push("Copying can only start on a keyframe, so clips may begin a few seconds early, and may end slightly late. Use Automatic for exact cuts.".into());
     }
     dropped_subtitles(clips, s, p);
     container_args(&mut a, s, video.map(|v| v.codec.as_str()));
