@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::ffmpeg::{AudioStream, Ffmpeg, MediaInfo, VideoStream, is_hardware};
 
+/// The thumbnail's name in the temporary folder. `runner` writes it there.
+pub const COVER: &str = "cover.jpg";
+
 /// Times closer than this to the start or end of a file count as untrimmed.
 const EDGE: f64 = 0.02;
 
@@ -112,6 +115,10 @@ impl Format {
             _ => false,
         }
     }
+    /// Can the file carry a thumbnail? FFmpeg drops them from MOV without a word.
+    pub fn takes_cover(self) -> bool {
+        matches!(self, Self::Mp4 | Self::Mkv | Self::M4a | Self::Mp3 | Self::Flac)
+    }
     fn takes_audio(self, codec: &str) -> bool {
         match self {
             Self::Mp4 => matches!(codec, "aac" | "mp3" | "ac3" | "eac3" | "alac" | "opus"),
@@ -178,6 +185,16 @@ impl AudioCodec {
     }
 }
 
+/// A thumbnail to store in the exported file: a complete JPEG.
+#[derive(Clone, PartialEq)]
+pub struct Cover(pub Arc<[u8]>);
+
+impl std::fmt::Debug for Cover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Cover({} bytes)", self.0.len())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -194,6 +211,9 @@ pub struct Settings {
     /// Percent.
     pub volume: u32,
     pub subtitles: bool,
+    /// Belongs to the current files, so it is not remembered between launches.
+    #[serde(skip)]
+    pub cover: Option<Cover>,
 }
 
 impl Default for Settings {
@@ -209,6 +229,7 @@ impl Default for Settings {
             hardware: cfg!(target_os = "macos"),
             volume: 100,
             subtitles: true,
+            cover: None,
         }
     }
 }
@@ -228,6 +249,10 @@ impl Settings {
         if !keep {
             self.audio = A::Auto;
         }
+    }
+    /// The thumbnail, if there is one and the format can hold it.
+    pub fn usable_cover(&self) -> Option<&Cover> {
+        self.cover.as_ref().filter(|_| self.format.takes_cover())
     }
     fn pick<T: Copy>(&self, high: T, balanced: T, small: T) -> T {
         match self.quality {
@@ -297,7 +322,7 @@ fn target_size(v: &VideoStream, max: Option<u32>) -> (u32, u32) {
     (even(v.width as f64 * k), even(v.height as f64 * k))
 }
 
-fn rotation_filter(deg: u32) -> Option<&'static str> {
+pub(crate) fn rotation_filter(deg: u32) -> Option<&'static str> {
     match deg {
         90 => Some("transpose=1"),
         180 => Some("hflip,vflip"),
@@ -316,23 +341,51 @@ fn pixel_format(codec: VideoCodec, encoder: &str, ten_bit: bool) -> &'static str
     }
 }
 
+/// Read the thumbnail as one more input. Goes after the other inputs.
+fn cover_input(a: &mut Args, s: &Settings, work: &Path) {
+    if s.usable_cover().is_some() && s.format != Format::Mkv {
+        a.add(&["-i"]).path(&work.join(COVER));
+    }
+}
+
+/// Store the thumbnail, which is input number `input`. Goes after the other streams.
+fn cover_output(a: &mut Args, s: &Settings, input: usize, work: &Path, p: &mut Plan) {
+    if s.cover.is_none() {
+        return;
+    }
+    if s.usable_cover().is_none() {
+        p.notes.push(format!("{} can't hold a thumbnail, so it is left out. Use {} to keep it.",
+            s.format.label(), if s.format.has_video() { "MP4 or MKV" } else { "M4A, MP3 or FLAC" }));
+        return;
+    }
+    if s.format == Format::Mkv {
+        // Players look for an attachment with this name.
+        a.add(&["-attach"]).path(&work.join(COVER));
+        a.add(&["-metadata:s:t:0", "mimetype=image/jpeg", "-metadata:s:t:0", "filename=cover.jpg"]);
+    } else {
+        let n = s.format.has_video() as u8; // it follows the real video, if any
+        a.add(&["-map", &format!("{input}:v:0"), &format!("-c:v:{n}"), "copy", &format!("-disposition:v:{n}"), "attached_pic"]);
+    }
+    p.summary.push("Thumbnail: added".into());
+}
+
 fn video_args(a: &mut Args, codec: VideoCodec, enc: &str, s: &Settings, size: (u32, u32), fps: f64) {
-    a.add(&["-c:v", enc]);
+    a.add(&["-c:v:0", enc]);
     match enc {
         "libx264" => a.add(&["-preset", "medium", "-crf", s.pick("18", "22", "27")]),
         "libx265" => a.add(&["-preset", "medium", "-crf", s.pick("20", "25", "30")]),
         "libsvtav1" => a.add(&["-preset", "8", "-crf", s.pick("24", "32", "42")]),
-        "libaom-av1" => a.add(&["-cpu-used", "6", "-row-mt", "1", "-b:v", "0", "-crf", s.pick("22", "30", "40")]),
+        "libaom-av1" => a.add(&["-cpu-used", "6", "-row-mt", "1", "-b:v:0", "0", "-crf", s.pick("22", "30", "40")]),
         "libvpx-vp9" => {
-            a.add(&["-deadline", "good", "-cpu-used", "3", "-row-mt", "1", "-b:v", "0", "-crf", s.pick("24", "32", "40")])
+            a.add(&["-deadline", "good", "-cpu-used", "3", "-row-mt", "1", "-b:v:0", "0", "-crf", s.pick("24", "32", "40")])
         }
-        "prores_ks" => a.add(&["-profile:v", s.pick("3", "2", "1")]),
+        "prores_ks" => a.add(&["-profile:v:0", s.pick("3", "2", "1")]),
         _ => {
             // These have no quality setting that works everywhere, so aim for a
             // bitrate that suits the picture size.
             let bits_per_pixel = s.pick(0.16, 0.09, 0.045) * if codec == VideoCodec::H264 { 1.0 } else { 0.6 };
             let rate = size.0 as f64 * size.1 as f64 * fps.clamp(10.0, 60.0) * bits_per_pixel;
-            a.add(&["-b:v", &format!("{}k", (rate / 1000.0).max(300.0) as u64)])
+            a.add(&["-b:v:0", &format!("{}k", (rate / 1000.0).max(300.0) as u64)])
         }
     };
 }
@@ -356,7 +409,7 @@ fn audio_args(a: &mut Args, codec: AudioCodec, enc: &str, s: &Settings, surround
 fn container_args(a: &mut Args, s: &Settings, video: Option<&str>) {
     if matches!(s.format, Format::Mp4 | Format::Mov) {
         if video == Some("hevc") {
-            a.add(&["-tag:v", "hvc1"]); // without this QuickTime won't play HEVC
+            a.add(&["-tag:v:0", "hvc1"]); // without this QuickTime won't play HEVC
         }
         a.add(&["-movflags", "+faststart"]);
     }
@@ -417,14 +470,15 @@ pub fn plan(ff: &Ffmpeg, clips: &[Clip], s: &Settings, out: &Path, work: &Path) 
     let hdr = clips.iter().any(|c| c.info.video.as_ref().is_some_and(|v| v.hdr));
     if s.format == Format::Gif {
         gif(clips, s, out, &mut p);
+        cover_output(&mut Args::default(), s, 0, work, &mut p); // only for its note
     } else if let [clip] = clips {
-        single(ff, clip, s, out, &mut p)?;
+        single(ff, clip, s, out, work, &mut p)?;
     } else if (s.format.has_video() && s.video == VideoCodec::Copy)
         || (!s.format.has_video() && s.audio == AudioCodec::Copy)
     {
         join_copy(ff, clips, s, out, work, &mut p)?;
     } else {
-        join_encode(ff, clips, s, out, &mut p)?;
+        join_encode(ff, clips, s, out, work, &mut p)?;
     }
     if hdr && p.summary.iter().any(|l| l.starts_with("Video: encode") && !l.contains("H.265") && !l.contains("AV1"))
         || hdr && s.format == Format::Gif
@@ -440,9 +494,10 @@ fn base() -> Args {
     a
 }
 
-fn single(ff: &Ffmpeg, c: &Clip, s: &Settings, out: &Path, p: &mut Plan) -> Result<(), String> {
+fn single(ff: &Ffmpeg, c: &Clip, s: &Settings, out: &Path, work: &Path, p: &mut Plan) -> Result<(), String> {
     let mut a = base();
     a.input(c);
+    cover_input(&mut a, s, work);
     let video = c.info.video.as_ref().filter(|_| s.format.has_video());
 
     let mut video_copied = true;
@@ -470,7 +525,7 @@ fn single(ff: &Ffmpeg, c: &Clip, s: &Settings, out: &Path, p: &mut Plan) -> Resu
         a.add(&["-map", &format!("0:{}", v.index)]);
         match action {
             Do::Copy => {
-                a.add(&["-c:v", "copy"]);
+                a.add(&["-c:v:0", "copy"]);
                 p.summary.push(format!("Video: copy {} unchanged", v.codec.to_uppercase()));
                 if c.cut_at_start() || c.cut_at_end() {
                     p.notes.push("Copying can only start on a keyframe, so the clip may begin a few seconds early, and may end slightly late. Use Automatic for an exact cut.".into());
@@ -489,7 +544,7 @@ fn single(ff: &Ffmpeg, c: &Clip, s: &Settings, out: &Path, p: &mut Plan) -> Resu
                 }
                 f.extend(rotation_filter(s.rotate).map(String::from));
                 f.push(format!("format={}", pixel_format(codec, enc, v.ten_bit())));
-                a.add(&["-vf", &f.join(",")]);
+                a.add(&["-filter:v:0", &f.join(",")]);
                 video_args(&mut a, codec, enc, s, size, s.fps.map_or(v.fps, f64::from));
                 let (w, h) = if s.rotate % 180 == 90 { (size.1, size.0) } else { size };
                 p.summary.push(format!("Video: encode to {}, {w}×{h}", describe_encoder(codec.label(), enc)));
@@ -556,9 +611,10 @@ fn single(ff: &Ffmpeg, c: &Clip, s: &Settings, out: &Path, p: &mut Plan) -> Resu
     }
 
     subtitles(&mut a, c, s, p);
-    if !s.format.has_video() {
+    if !s.format.has_video() && s.usable_cover().is_none() {
         a.add(&["-vn"]);
     }
+    cover_output(&mut a, s, 1, work, p);
     container_args(&mut a, s, out_video.as_deref());
     if video_copied && c.cut_at_start() {
         a.add(&["-avoid_negative_ts", "make_zero"]);
@@ -651,7 +707,7 @@ fn canvas(clips: &[Clip], s: &Settings) -> Option<((u32, u32), f64, bool)> {
     Some((target_size(v, s.max_size), s.fps.map_or(v.fps, f64::from), ten_bit))
 }
 
-fn join_encode(ff: &Ffmpeg, clips: &[Clip], s: &Settings, out: &Path, p: &mut Plan) -> Result<(), String> {
+fn join_encode(ff: &Ffmpeg, clips: &[Clip], s: &Settings, out: &Path, work: &Path, p: &mut Plan) -> Result<(), String> {
     let has_audio = s.audio != AudioCodec::Remove && clips.iter().any(|c| !c.info.audio.is_empty());
     let video = match canvas(clips, s).filter(|_| s.format.has_video()) {
         Some((size, fps, ten_bit)) => {
@@ -664,6 +720,7 @@ fn join_encode(ff: &Ffmpeg, clips: &[Clip], s: &Settings, out: &Path, p: &mut Pl
     for c in clips {
         a.input(c);
     }
+    cover_input(&mut a, s, work);
     let graph = join_graph(clips, s, video.map(|(size, fps, _, _, pix)| (size, fps, pix)), has_audio);
     a.add(&["-filter_complex", &graph]);
     if let Some((size, fps, codec, enc, _)) = video {
@@ -696,6 +753,7 @@ fn join_encode(ff: &Ffmpeg, clips: &[Clip], s: &Settings, out: &Path, p: &mut Pl
     dropped_subtitles(clips, s, p);
     // Chapters of the first file would point at the wrong places.
     a.add(&["-map_chapters", "-1"]);
+    cover_output(&mut a, s, clips.len(), work, p);
     container_args(&mut a, s, video.filter(|v| v.2 == VideoCodec::H265).map(|_| "hevc"));
     a.path(out);
     p.steps.push(Step { args: a.0, seconds: clips.iter().map(Clip::len).sum(), fps: None, list: None });
@@ -768,9 +826,10 @@ fn join_copy(ff: &Ffmpeg, clips: &[Clip], s: &Settings, out: &Path, work: &Path,
     let list_path = work.join("parts.txt");
     let mut a = base();
     a.add(&["-f", "concat", "-safe", "0", "-i"]).path(&list_path);
+    cover_input(&mut a, s, work);
     a.add(&["-map", "0"]);
     if let Some(v) = video {
-        a.add(&["-c:v", "copy"]);
+        a.add(&["-c:v:0", "copy"]);
         p.summary.push(format!("Video: copy {} unchanged", v.codec.to_uppercase()));
     }
     if let Some(t) = audio {
@@ -802,6 +861,7 @@ fn join_copy(ff: &Ffmpeg, clips: &[Clip], s: &Settings, out: &Path, work: &Path,
         p.notes.push("Copying can only start on a keyframe, so clips may begin a few seconds early, and may end slightly late. Use Automatic for exact cuts.".into());
     }
     dropped_subtitles(clips, s, p);
+    cover_output(&mut a, s, 1, work, p);
     container_args(&mut a, s, video.map(|v| v.codec.as_str()));
     a.path(out);
     p.steps.push(Step {

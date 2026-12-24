@@ -11,8 +11,8 @@ use eframe::egui::{self, Align, Color32, Key, Layout, Modifiers, RichText, Sense
 use serde::{Deserialize, Serialize};
 
 use crate::ffmpeg::{self, Ffmpeg, MediaInfo};
-use crate::plan::{AudioCodec, Clip, Format, Plan, Quality, Settings, VideoCodec, free_path, plan, shell};
-use crate::preview;
+use crate::plan::{AudioCodec, Clip, Cover, Format, Plan, Quality, Settings, VideoCodec, free_path, plan, shell};
+use crate::preview::{self, CoverSource};
 use crate::runner::{self, Failure, Progress};
 
 const ACCENT: Color32 = Color32::from_rgb(74, 163, 255);
@@ -22,6 +22,12 @@ const MEDIA_EXTS: &[&str] = &[
     "mkv", "webm", "mp4", "m4v", "mov", "avi", "wmv", "flv", "mpg", "mpeg", "ts", "m2ts", "mts", "3gp", "ogv", "vob",
     "gif", "mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "aiff", "wma",
 ];
+
+const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "heic", "avif", "bmp", "tif", "tiff"];
+
+fn is_image(p: &Path) -> bool {
+    p.extension().is_some_and(|e| IMAGE_EXTS.contains(&e.to_string_lossy().to_lowercase().as_str()))
+}
 
 /// What is remembered between launches.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -77,6 +83,7 @@ enum Msg {
     File(Result<MediaInfo, String>),
     FilesDone,
     Frame(FrameKey, Result<preview::Frame, String>),
+    Cover(CoverSource, Result<(Cover, preview::Frame), String>),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -111,6 +118,9 @@ pub struct App {
     queue: Sender<Work>,
     frame_busy: bool,
     frame: Option<(FrameKey, Result<egui::TextureHandle, String>)>,
+    /// A thumbnail is being made. The finished one is in `prefs.settings.cover`.
+    cover_busy: bool,
+    cover: Option<(CoverSource, egui::TextureHandle)>,
     confirm_quit: bool,
     quitting: bool,
 }
@@ -224,6 +234,8 @@ impl App {
             queue,
             frame_busy: false,
             frame: None,
+            cover_busy: false,
+            cover: None,
             confirm_quit: false,
             quitting: false,
         };
@@ -293,6 +305,18 @@ impl App {
                         self.ctx.load_texture("preview", image, egui::TextureOptions::LINEAR)
                     });
                     self.frame = Some((key, result));
+                }
+                Msg::Cover(source, result) => {
+                    self.cover_busy = false;
+                    match result {
+                        Ok((cover, f)) => {
+                            let image = egui::ColorImage::from_rgba_unmultiplied(f.size, &f.rgba);
+                            let tex = self.ctx.load_texture("cover", image, egui::TextureOptions::LINEAR);
+                            self.cover = Some((source, tex));
+                            self.prefs.settings.cover = Some(cover);
+                        }
+                        Err(e) => self.errors.push(e),
+                    }
                 }
             }
         }
@@ -427,6 +451,78 @@ impl App {
         self.add_files(picked.unwrap_or_default());
     }
 
+    // ---- thumbnail ----
+
+    pub fn set_cover(&mut self, source: CoverSource) {
+        let Engine::Ready(ff) = &self.engine else { return };
+        if self.cover_busy {
+            return;
+        }
+        self.cover_busy = true;
+        let ff = ff.path.clone();
+        self.background(move |tx| {
+            let made = preview::cover(&ff, &source);
+            let _ = tx.send(Msg::Cover(source, made));
+        });
+    }
+
+    fn remove_cover(&mut self) {
+        self.cover = None;
+        self.prefs.settings.cover = None;
+    }
+
+    /// A thumbnail taken from the video turns with it.
+    fn turn_cover(&mut self) {
+        let now = self.prefs.settings.rotate;
+        if !self.cover_busy
+            && let Some((CoverSource::Frame { info, time, rotate }, _)) = &self.cover
+            && *rotate != now
+        {
+            let source = CoverSource::Frame { info: info.clone(), time: *time, rotate: now };
+            self.remove_cover();
+            self.set_cover(source);
+        }
+    }
+
+    fn cover_ui(&mut self, ui: &mut egui::Ui) {
+        heading(ui, "Thumbnail");
+        let mut remove = false;
+        if let Some((source, tex)) = &self.cover {
+            let name = match source {
+                CoverSource::Image(p) => p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                CoverSource::Frame { info, time, .. } => format!("{} at {}", info.name(), clock(*time)),
+            };
+            ui.add(egui::Image::new((tex.id(), vec2(160.0, 90.0))).corner_radius(4.0).alt_text("Thumbnail picture"));
+            ui.horizontal(|ui| {
+                remove = ui.add_enabled(!self.cover_busy, egui::Button::new("Remove thumbnail").small()).clicked();
+                ui.add(egui::Label::new(&name).truncate()).on_hover_text(&name);
+            });
+        }
+        if remove {
+            self.remove_cover();
+        }
+        let clip = self.index().map(|i| self.items[i].clip.info.clone()).filter(|c| c.video.is_some());
+        let ready = !self.cover_busy && matches!(self.engine, Engine::Ready(_));
+        ui.horizontal(|ui| {
+            if ui.add_enabled(ready, egui::Button::new("Choose image…")).on_hover_text("Or drop a picture on the window").clicked()
+                && let Some(p) = rfd::FileDialog::new().set_title("Choose a thumbnail").add_filter("Pictures", IMAGE_EXTS).pick_file()
+            {
+                self.set_cover(CoverSource::Image(p));
+            }
+            if ui.add_enabled(ready && clip.is_some(), egui::Button::new("Use current frame")).on_hover_text("The picture shown in the preview").clicked()
+                && let Some(info) = clip
+            {
+                self.set_cover(CoverSource::Frame { info, time: self.playhead, rotate: self.prefs.settings.rotate });
+            }
+            if self.cover_busy {
+                ui.spinner();
+            }
+        });
+        if self.prefs.separate && self.items.len() > 1 && self.prefs.settings.usable_cover().is_some() {
+            ui.weak("Every exported file gets this thumbnail.");
+        }
+    }
+
     // ---- exporting ----
 
     fn clips(&self) -> Vec<Clip> {
@@ -516,7 +612,12 @@ impl App {
         let dropped: Vec<PathBuf> = ui.input(|i| {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| p.is_file()).collect()
         });
-        self.add_files(dropped);
+        let (pictures, media): (Vec<_>, Vec<_>) = dropped.into_iter().partition(|p| is_image(p));
+        self.add_files(media);
+        if let Some(p) = pictures.into_iter().next() {
+            self.set_cover(CoverSource::Image(p));
+        }
+        self.turn_cover();
         self.shortcuts(ui);
         self.quit_ui(ui);
 
@@ -1003,6 +1104,8 @@ impl App {
                 });
             }
 
+            self.cover_ui(ui);
+
             heading(ui, "Save to");
             let folder = self.prefs.folder.as_ref().map_or("Same folder as the source".to_string(), |f| f.display().to_string());
             ui.add(egui::Label::new(&folder).truncate()).on_hover_text(&folder);
@@ -1036,7 +1139,8 @@ impl App {
                             ui.add_space(3.0);
                             ui.label(RichText::new(n).color(note_color(ui)));
                         }
-                        if let ([step], Engine::Ready(ff)) = (p.steps.as_slice(), &self.engine) {
+                        // With a thumbnail the command needs a file that only exists during an export.
+                        if let ([step], Engine::Ready(ff), None) = (p.steps.as_slice(), &self.engine, self.prefs.settings.usable_cover()) {
                             ui.add_space(6.0);
                             if ui.small_button("Copy FFmpeg command").on_hover_text("To run or adjust it in a terminal").clicked() {
                                 ui.ctx().copy_text(shell(&ff.path, &step.args));
@@ -1065,7 +1169,7 @@ impl App {
             _ if self.prefs.separate => format!("Export {n} files"),
             _ => format!("Join {n} clips and export"),
         };
-        let ready = n > 0 && matches!(self.engine, Engine::Ready(_));
+        let ready = n > 0 && !self.cover_busy && matches!(self.engine, Engine::Ready(_));
         let button = egui::Button::new(RichText::new(label).size(16.0).strong().color(Color32::WHITE))
             .fill(Color32::from_rgb(24, 104, 196))
             .min_size(vec2(ui.available_width(), 38.0));

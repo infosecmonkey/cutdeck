@@ -7,6 +7,7 @@ use std::sync::{Arc, LazyLock};
 
 use cutdeck::ffmpeg::{self, Ffmpeg, MediaInfo, probe};
 use cutdeck::plan::*;
+use cutdeck::preview::CoverSource;
 use cutdeck::{preview, runner};
 
 struct Fixtures {
@@ -236,4 +237,140 @@ fn previews() {
     assert_eq!((f.color(&v, 0.0), f.color(&v, v.duration)), ('r', 'b'));
     let wave = preview::frame(&f.ff.path, &f.info("it's_a_tone.flac"), 1.0, (400, 300)).unwrap();
     assert_eq!(wave.size, [400, 100]);
+}
+
+/// The colour stored as the file's thumbnail, which must be marked as one.
+fn stored_cover(f: &Fixtures, file: &Path) -> Option<char> {
+    let out = ffmpeg::command(&f.ff.path)
+        .args(["-v", "error", "-i"])
+        .arg(file)
+        .args(["-map", "0:v", "-map", "-0:V", "-frames:v", "1", "-vf", "scale=1:1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+        .output()
+        .unwrap();
+    match out.stdout.as_slice() {
+        [] => None,
+        [r, g, b] => Some(match (*r > 120, *g > 120, *b > 120) {
+            (true, false, false) => 'r',
+            (false, true, false) => 'g',
+            (false, false, true) => 'b',
+            _ => '?',
+        }),
+        other => panic!("{} thumbnail bytes", other.len()),
+    }
+}
+
+#[test]
+fn thumbnails_on_every_route() {
+    let f = fixtures!();
+    // Lime, so it can't be mistaken for the red and blue video.
+    let source = CoverSource::Frame { info: f.info("silent.mp4"), time: 1.0, rotate: 0 };
+    let cover = Some(preview::cover(&f.ff.path, &source).unwrap().0);
+    let whole = vec![Clip::whole(f.info("a.mkv"))];
+    let trimmed = vec![f.clip("a.mkv", 4.0, 6.0)];
+    let joined = vec![f.clip("a.mkv", 0.0, 1.0), f.clip("it's_a_tone.flac", 0.0, 1.0), f.clip("a.mkv", 8.0, 9.0)];
+    let same = vec![Clip::whole(f.info("a.mkv")); 2];
+    // Only two of these use the hardware encoder, which refuses too many exports at once.
+    let base = |format| Settings { cover: cover.clone(), hardware: false, ..settings(format) };
+    let copy = |format| Settings { video: VideoCodec::Copy, ..base(format) };
+    let hevc = |hardware| Settings { video: VideoCodec::H265, hardware, ..base(Format::Mp4) };
+    let mut cases = vec![
+        ("copy", &whole, base(Format::Mp4)),
+        ("copy", &whole, base(Format::Mkv)),
+        ("trim", &trimmed, base(Format::Mp4)),
+        ("trim", &trimmed, base(Format::Mkv)),
+        ("trim-hw", &trimmed, Settings { hardware: true, ..base(Format::Mp4) }),
+        ("join", &joined, base(Format::Mp4)),
+        ("join", &joined, base(Format::Mkv)),
+        ("join-copy", &same, copy(Format::Mp4)),
+        ("join-copy", &same, copy(Format::Mkv)),
+    ];
+    if VideoCodec::H265.encoder(&f.ff, false).is_some() {
+        cases.push(("hevc-sw", &trimmed, hevc(false)));
+        cases.push(("hevc-hw", &trimmed, hevc(true)));
+    }
+    for format in [Format::M4a, Format::Mp3, Format::Flac] {
+        cases.push(("sound", &trimmed, base(format)));
+        cases.push(("sound-join", &joined, base(format)));
+    }
+    std::thread::scope(|t| {
+        for (name, clips, s) in cases {
+            t.spawn(move || {
+                let o = f.export(&format!("cover-{name}.{}", s.format.ext()), clips, &s);
+                let label = format!("{name} {:?}", s.format);
+                assert_eq!(stored_cover(f, &o.path), Some('g'), "{label}");
+                near(o.duration, clips.iter().map(Clip::len).sum(), 0.2);
+                // The thumbnail neither replaces the video nor counts as one.
+                assert_eq!(o.video.is_some(), s.format.has_video(), "{label}");
+                if s.format.has_video() {
+                    assert_eq!(f.color(&o, 0.5), 'r', "{label}");
+                }
+                if name == "copy" {
+                    assert_eq!((o.audio.len(), o.subtitles.len()), (2, 1), "{label}");
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn formats_without_thumbnails_say_so() {
+    let f = fixtures!();
+    let source = CoverSource::Frame { info: f.info("silent.mp4"), time: 0.0, rotate: 0 };
+    let cover = Some(preview::cover(&f.ff.path, &source).unwrap().0);
+    for format in [Format::Mov, Format::WebM, Format::Avi, Format::Gif, Format::Wav, Format::Opus] {
+        let s = Settings { cover: cover.clone(), max_size: Some(240), hardware: false, ..settings(format) };
+        let clips = [f.clip("a.mkv", 0.0, 1.0)];
+        let p = plan(&f.ff, &clips, &s, Path::new("o"), Path::new("w")).unwrap();
+        assert!(p.notes.iter().any(|n| n.contains("can't hold a thumbnail")), "{format:?}: {:?}", p.notes);
+        let o = f.export(&format!("no-cover.{}", format.ext()), &clips, &s);
+        assert_eq!(stored_cover(f, &o.path), None, "{format:?}");
+    }
+}
+
+#[test]
+fn thumbnail_sources() {
+    let f = fixtures!();
+    let make = |args: &str, name: &str| {
+        let path = f.dir.join(name);
+        let ok = ffmpeg::command(&f.ff.path).args(["-v", "error", "-y"]).args(args.split_whitespace()).arg(&path).status().unwrap();
+        assert!(ok.success(), "{name}");
+        path
+    };
+    let size = |c: &Cover| {
+        let file = f.dir.join(format!("size-{}.jpg", c.0.len()));
+        std::fs::write(&file, &c.0).unwrap();
+        let out = ffmpeg::command(&f.ff.path).args(["-hide_banner", "-i"]).arg(&file).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stderr).into_owned();
+        let at = text.split([',', ' ']).find_map(|w| {
+            let (w, h) = w.split_once('x')?;
+            Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
+        });
+        at.unwrap()
+    };
+    let get = |s: CoverSource| preview::cover(&f.ff.path, &s);
+    // Large pictures shrink, keeping their shape; a % in the name is not a pattern.
+    let big = make("-f lavfi -i color=red:s=4000x3000 -frames:v 1 -update 1", "big.png");
+    let odd = make("-f lavfi -i color=blue@0.5:s=301x201,format=rgba -frames:v 1 -update 1", "odd.png");
+    let percent = f.dir.join("100%d off.png");
+    std::fs::copy(&odd, &percent).unwrap();
+    let (c, view) = get(CoverSource::Image(big)).unwrap();
+    assert_eq!((size(&c), view.size), ((1280, 960), [320, 180]));
+    assert_eq!(size(&get(CoverSource::Image(odd)).unwrap().0), (300, 200));
+    assert_eq!(size(&get(CoverSource::Image(percent)).unwrap().0), (300, 200));
+    // Frames are the right way up, turned like the export, and exist at the very end.
+    let info = f.info("rot.mp4");
+    let frame = |time, rotate| get(CoverSource::Frame { info: info.clone(), time, rotate }).unwrap().0;
+    assert_eq!(size(&frame(0.0, 0)), (480, 360));
+    assert_eq!(size(&frame(info.duration, 90)), (360, 480));
+    // Apple's HEIC encoder stores large pictures as tiles, like an iPhone does.
+    #[cfg(target_os = "macos")]
+    {
+        let photo = f.dir.join("photo.heic");
+        let ok = std::process::Command::new("sips").args(["-s", "format", "heic"]).arg(f.dir.join("big.png"))
+            .arg("--out").arg(&photo).output().unwrap();
+        assert!(ok.status.success());
+        assert_eq!(size(&get(CoverSource::Image(photo)).unwrap().0), (1280, 960));
+    }
+    let e = get(CoverSource::Image(f.dir.join("s.srt"))).err().unwrap();
+    assert!(e.contains("s.srt: can't be used as a thumbnail"), "{e}");
 }

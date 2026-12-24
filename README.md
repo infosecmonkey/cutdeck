@@ -47,6 +47,8 @@ without FFmpeg the app opens with a popup that gives the Homebrew and FFmpeg com
 * **Cut a piece out:** split before it and after it, remove the middle clip, then export the rest joined.
 * **Join:** add several files, order them with Up and Down, choose *Join into one file*.
 * **Batch:** add several files and choose *Separate files*.
+* **Thumbnail:** press *Use current frame*, or choose or drop a picture. It is stored in the file, so Finder and many
+  players show it. Works with MP4, MKV, M4A, MP3 and FLAC.
 
 | Key | |
 |---|---|
@@ -67,6 +69,7 @@ Existing files are never overwritten. Exports are written under a temporary name
 
 * The preview shows still frames. There is no playback with sound.
 * Joining keeps the first audio track of each clip and drops subtitles.
+* MOV, WebM, AVI, GIF, WAV and Opus exports can't hold a thumbnail. A thumbnail already in a source file isn't carried over.
 * HDR is not tone-mapped. Use H.265 or AV1 to keep it.
 
 ## Code

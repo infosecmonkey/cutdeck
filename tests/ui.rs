@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use cutdeck::app::{App, Prefs};
-use cutdeck::{ffmpeg, plan::Format};
+use cutdeck::{ffmpeg, plan::Format, preview::CoverSource};
 use eframe::egui::{self, Key, Modifiers, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
 
@@ -125,4 +125,45 @@ fn problems_are_explained() {
     assert!(h.query_by_label_contains("notes.mkv").is_some());
     assert!(h.query_by_label_contains("WebM can't hold MPEG4 video").is_some());
     shot(&mut h, "5-problems-light");
+}
+
+#[test]
+fn thumbnail_from_a_frame_and_from_an_image() {
+    let Ok(ff) = ffmpeg::locate(None) else { return eprintln!("SKIPPED: no FFmpeg found") };
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ui-thumbnail");
+    let file = sample(&dir, &ff.path);
+    let mut h = window(Prefs::default(), true);
+    h.step();
+    h.state_mut().as_mut().unwrap().add_files(vec![file]);
+    wait(&mut h, "file", |h| h.query_by_label("1 clip").is_some());
+    h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowRight);
+    h.step();
+    click(&mut h, "Use current frame");
+    wait(&mut h, "thumbnail", |h| h.query_by_label("Thumbnail picture").is_some());
+    assert!(h.query_by_label("holiday.mkv at 00:00:01.000").is_some());
+    assert!(h.query_by_label("Thumbnail: added").is_some());
+    shot(&mut h, "6-thumbnail");
+    // Turning the video turns the thumbnail.
+    let bytes = |h: &Ui| h.state().as_ref().unwrap().prefs.settings.cover.clone();
+    let upright = bytes(&h);
+    click(&mut h, "90°");
+    wait(&mut h, "turned thumbnail", |h| bytes(h).is_some_and(|c| Some(c) != upright));
+    shot(&mut h, "7-thumbnail-turned");
+    click(&mut h, "0°");
+    wait(&mut h, "upright thumbnail", |h| bytes(h) == upright);
+
+    click(&mut h, "Export");
+    wait(&mut h, "export", |h| h.query_by_label_contains("Done,").is_some());
+    let banner = ffmpeg::command(&ff.path).arg("-i").arg(dir.join("holiday.mp4")).output().unwrap();
+    assert!(String::from_utf8_lossy(&banner.stderr).contains("(attached pic)"));
+
+    click(&mut h, "Remove thumbnail");
+    assert!(h.query_by_label("Thumbnail picture").is_none() && bytes(&h).is_none());
+
+    // A bad picture is reported and changes nothing.
+    std::fs::write(dir.join("bad.png"), "not a picture").unwrap();
+    let bad = CoverSource::Image(dir.join("bad.png"));
+    h.state_mut().as_mut().unwrap().set_cover(bad);
+    wait(&mut h, "message", |h| h.query_by_label_contains("bad.png: can't be used").is_some());
+    assert!(bytes(&h).is_none());
 }

@@ -9,7 +9,7 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use crate::ffmpeg::{Ffmpeg, command};
-use crate::plan::{Clip, Plan, Settings, free_path, plan};
+use crate::plan::{COVER, Clip, Plan, Settings, free_path, plan};
 
 #[derive(Clone, Debug, Default)]
 pub struct Progress {
@@ -64,6 +64,10 @@ pub fn export(
     let work = WorkDir::new().map_err(|e| err("Cannot create a temporary folder", e))?;
     let partial = free_path(dir, &format!(".{stem}.partial-{}", std::process::id()), ext, &[]);
     let Plan { steps, .. } = plan(ff, clips, settings, &partial, &work.0).map_err(Failure::Error)?;
+
+    if let Some(cover) = settings.usable_cover() {
+        std::fs::write(work.0.join(COVER), &cover.0).map_err(|e| err("Cannot write a temporary file", e))?;
+    }
 
     let total: f64 = steps.iter().map(|s| s.seconds).sum::<f64>().max(0.001);
     let started = Instant::now();
